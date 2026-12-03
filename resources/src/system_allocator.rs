@@ -418,6 +418,69 @@ impl SystemAllocator {
         Ok(())
     }
 
+    /// Allocate a cold-boot bridge subtree in one free extent per MMIO pool.
+    /// Nested scopes isolate sibling bridges. Only committed allocations (including
+    /// aperture padding) are imported, so unused space remains available outside
+    /// the subtree. The callback must configure its bridge before returning.
+    /// On error MMIO allocations are rolled back; device programming is not.
+    pub fn with_pci_mmio_scope<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> Result<std::result::Result<T, E>> {
+        const BRIDGE_ALIGNMENT: u64 = 1 << 20;
+        let scoped = [
+            self.mmio_address_spaces[0].bridge_scope(BRIDGE_ALIGNMENT)?,
+            self.mmio_address_spaces[1].bridge_scope(BRIDGE_ALIGNMENT)?,
+        ];
+        let parent = std::mem::replace(&mut self.mmio_address_spaces, scoped);
+        let result = f(self);
+        let scoped = std::mem::replace(&mut self.mmio_address_spaces, parent);
+        if result.is_ok() {
+            let mut merged = self.mmio_address_spaces.clone();
+            for (parent, child) in merged.iter_mut().zip(scoped) {
+                parent.import_allocations(child)?;
+            }
+            self.mmio_address_spaces = merged;
+        }
+        Ok(result)
+    }
+
+    /// Reserve the padding and holes in a bridge aperture after allocating its
+    /// children. Reject unrelated allocations already decoded by that aperture.
+    /// Child ranges may be individual BARs or complete subordinate windows.
+    pub fn reserve_mmio_window(
+        &mut self,
+        window: AddressRange,
+        children: &[AddressRange],
+    ) -> Result<()> {
+        if window.is_empty() || !self.mmio_pools().iter().any(|p| p.contains_range(window)) {
+            return Err(Error::OutOfBounds);
+        }
+        for allocator in &self.mmio_address_spaces {
+            for range in allocator.allocated_ranges().filter(|r| r.overlaps(window)) {
+                if !children
+                    .iter()
+                    .any(|child| child.contains_range(range) || range.contains_range(*child))
+                {
+                    return Err(Error::RegionOverlap(range));
+                }
+            }
+        }
+        let gaps: Vec<_> = self
+            .mmio_address_spaces
+            .iter()
+            .flat_map(|a| a.free_ranges())
+            .map(|r| r.intersect(window))
+            .filter(|r| !r.is_empty())
+            .collect();
+        for gap in gaps {
+            let id = self.get_anon_alloc();
+            self.mmio_allocator_any()
+                .allocate_at(gap, id, "pci bridge padding".to_string())?;
+        }
+        Ok(())
+    }
+
     /// Gets an allocator to be used for platform device MMIO allocation.
     pub fn mmio_platform_allocator(&mut self) -> Option<&mut AddressAllocator> {
         self.mmio_platform_address_spaces.as_mut()
@@ -561,5 +624,86 @@ mod tests {
                 .is_err(),
             true
         );
+    }
+
+    #[test]
+    fn bar_audit_aperture_cannot_capture_foreign_allocation() {
+        let mut allocator = SystemAllocator::new(
+            SystemAllocatorConfig {
+                io: None,
+                low_mmio: AddressRange::from_start_and_end(0xd000_0000, 0xdfff_ffff),
+                high_mmio: AddressRange::from_start_and_end(1 << 32, (2 << 32) - 1),
+                platform_mmio: None,
+                first_irq: 5,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        let children = [
+            AddressRange::from_start_and_size(0xd000_0000, 1 << 20).unwrap(),
+            AddressRange::from_start_and_size(0xd020_0000, 1 << 20).unwrap(),
+        ];
+        let foreign = AddressRange::from_start_and_size(0xd010_0000, 1 << 20).unwrap();
+        for range in children {
+            allocator.reserve_mmio(range).unwrap();
+        }
+        allocator.reserve_mmio(foreign).unwrap();
+        let window = AddressRange::from_start_and_size(0xd000_0000, 3 << 20).unwrap();
+        assert_eq!(
+            allocator.reserve_mmio_window(window, &children),
+            Err(Error::RegionOverlap(foreign))
+        );
+    }
+    #[test]
+    fn bar_audit_scope_failure_restores_parent_and_can_retry() {
+        let mut resources = SystemAllocator::new(
+            SystemAllocatorConfig {
+                io: None,
+                low_mmio: AddressRange::from_start_and_end(0xd000_0000, 0xdfff_ffff),
+                high_mmio: AddressRange::empty(),
+                platform_mmio: None,
+                first_irq: 5,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        let before = resources.mmio_address_spaces.clone();
+        let result = resources
+            .with_pci_mmio_scope(|r| {
+                let id = r.get_anon_alloc();
+                r.mmio_allocator(MmioType::Low).allocate_with_align(
+                    1 << 20,
+                    id,
+                    "temporary".into(),
+                    1 << 20,
+                )?;
+                r.with_pci_mmio_scope(|r| {
+                    let id = r.get_anon_alloc();
+                    r.mmio_allocator(MmioType::Low).allocate_with_align(
+                        2 << 20,
+                        id,
+                        "nested".into(),
+                        1 << 20,
+                    )
+                })??;
+                Err::<(), _>(Error::OutOfSpace)
+            })
+            .unwrap();
+        assert_eq!(result, Err(Error::OutOfSpace));
+        assert_eq!(resources.mmio_address_spaces, before);
+        resources
+            .with_pci_mmio_scope(|r| {
+                let id = r.get_anon_alloc();
+                r.mmio_allocator(MmioType::Low).allocate_with_align(
+                    1 << 20,
+                    id,
+                    "retry".into(),
+                    1 << 20,
+                )
+            })
+            .unwrap()
+            .unwrap();
     }
 }

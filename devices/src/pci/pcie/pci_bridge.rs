@@ -10,6 +10,7 @@ use base::warn;
 use base::AsRawDescriptors;
 use base::RawDescriptor;
 use base::Tube;
+use resources::AddressRange;
 use resources::Alloc;
 use resources::AllocOptions;
 use resources::SystemAllocator;
@@ -139,46 +140,38 @@ impl PciBridge {
 
     fn write_bridge_window(
         &mut self,
-        window_base: u32,
-        window_size: u32,
+        window_base: u64,
+        window_size: u64,
         pref_window_base: u64,
         pref_window_size: u64,
-    ) {
-        // both window_base and window_size should be aligned to 1M
-        if window_base & (BR_WINDOW_ALIGNMENT as u32 - 1) == 0
-            && window_size != 0
-            && window_size & (BR_WINDOW_ALIGNMENT as u32 - 1) == 0
-        {
-            // the top of memory will be one less than a 1MB boundary
-            let limit = window_base + window_size - BR_WINDOW_ALIGNMENT as u32;
-            let value = (window_base >> BR_MEM_BASE_SHIFT) | limit;
-            self.write_config_register(BR_MEM_REG, 0, &value.to_le_bytes());
-        }
-
-        // both pref_window_base and pref_window_size should be aligned to 1M
-        if pref_window_base & (BR_WINDOW_ALIGNMENT - 1) == 0
-            && pref_window_size != 0
-            && pref_window_size & (BR_WINDOW_ALIGNMENT - 1) == 0
-        {
-            // the top of memory will be one less than a 1MB boundary
-            let limit = pref_window_base + pref_window_size - BR_WINDOW_ALIGNMENT;
-            let low_value = ((pref_window_base as u32) >> BR_MEM_BASE_SHIFT)
-                | (limit as u32)
-                | BR_PREF_MEM_64BIT;
-            self.write_config_register(BR_PREF_MEM_LOW_REG, 0, &low_value.to_le_bytes());
-            let high_base_value = (pref_window_base >> 32) as u32;
-            self.write_config_register(
-                BR_PREF_MEM_BASE_HIGH_REG,
-                0,
-                &high_base_value.to_le_bytes(),
-            );
-            let high_top_value = (limit >> 32) as u32;
-            self.write_config_register(
-                BR_PREF_MEM_LIMIT_HIGH_REG,
-                0,
-                &high_top_value.to_le_bytes(),
-            );
-        }
+    ) -> Result<(), PciDeviceError> {
+        // Compute both encodings before changing any config registers. Use an
+        // inclusive limit so a window ending at 4 GiB does not overflow u32.
+        let memory = bridge_window_range(window_base, window_size, false)?;
+        let prefetch = bridge_window_range(pref_window_base, pref_window_size, true)?;
+        let memory_reg = memory.map_or(0x0000_fff0, |r| {
+            (((r.start as u32) >> BR_MEM_BASE_SHIFT) & BR_MEM_BASE_MASK)
+                | (r.end as u32 & BR_MEM_LIMIT_MASK)
+        });
+        let (pref_reg, pref_base_high, pref_limit_high) =
+            prefetch.map_or((0x0001_fff1, 0, 0), |r| {
+                (
+                    (((r.start as u32) >> BR_MEM_BASE_SHIFT) & BR_MEM_BASE_MASK)
+                        | (r.end as u32 & BR_MEM_LIMIT_MASK)
+                        | BR_PREF_MEM_64BIT,
+                    (r.start >> 32) as u32,
+                    (r.end >> 32) as u32,
+                )
+            });
+        self.write_config_register(BR_MEM_REG, 0, &memory_reg.to_le_bytes());
+        self.write_config_register(BR_PREF_MEM_LOW_REG, 0, &pref_reg.to_le_bytes());
+        self.write_config_register(BR_PREF_MEM_BASE_HIGH_REG, 0, &pref_base_high.to_le_bytes());
+        self.write_config_register(
+            BR_PREF_MEM_LIMIT_HIGH_REG,
+            0,
+            &pref_limit_high.to_le_bytes(),
+        );
+        Ok(())
     }
 
     pub fn get_secondary_num(&self) -> u8 {
@@ -190,6 +183,31 @@ impl PciBridge {
     }
 }
 
+fn window_error(message: &str) -> PciDeviceError {
+    PciDeviceError::PciBusWindowAllocationFailure(message.to_string())
+}
+
+fn bridge_window_range(
+    base: u64,
+    size: u64,
+    prefetchable: bool,
+) -> Result<Option<AddressRange>, PciDeviceError> {
+    if size == 0 {
+        return Ok(None);
+    }
+    if base & !BR_WINDOW_MASK != 0 || size & !BR_WINDOW_MASK != 0 {
+        return Err(window_error("bridge window is not 1 MiB aligned"));
+    }
+    let range = AddressRange::from_start_and_size(base, size)
+        .ok_or_else(|| window_error("bridge window address overflow"))?;
+    if !prefetchable && range.end > u32::MAX as u64 {
+        return Err(window_error(
+            "non-prefetchable bridge window exceeds 32 bits",
+        ));
+    }
+    Ok(Some(range))
+}
+
 fn finalize_window(
     resources: &mut SystemAllocator,
     prefetchable: bool,
@@ -197,43 +215,51 @@ fn finalize_window(
     mut base: u64,
     mut size: u64,
     alignment: u64,
-) -> std::result::Result<(u64, u64), PciDeviceError> {
+    reserve_empty: bool,
+) -> Result<(u64, u64), PciDeviceError> {
+    // A cold bridge without resources of this type needs no aperture.
+    if size == 0 && !reserve_empty {
+        return Ok((0, 0));
+    }
     if size == 0 {
-        // Allocate at least 2MB bridge winodw
         size = BR_MEM_MINIMUM;
     }
-    // if base isn't set, allocate a new one
     if base == u64::MAX {
-        // align size to 1MB
-        if size & (BR_WINDOW_ALIGNMENT - 1) != 0 {
-            size = (size + BR_WINDOW_ALIGNMENT - 1) & BR_WINDOW_MASK;
-        }
-        match resources.allocate_mmio(
-            size,
-            alloc,
-            "pci_bridge_window".to_string(),
-            AllocOptions::new()
-                .prefetchable(prefetchable)
-                .align(alignment),
-        ) {
-            Ok(addr) => Ok((addr, size)),
-            Err(e) => Err(PciDeviceError::PciBusWindowAllocationFailure(format!(
-                "failed to allocate bridge window: {}",
-                e
-            ))),
-        }
+        size = size
+            .checked_add(BR_WINDOW_ALIGNMENT - 1)
+            .ok_or_else(|| window_error("bridge window size overflow"))?
+            & BR_WINDOW_MASK;
+        bridge_window_range(0, size, prefetchable)?;
+        base = resources
+            .allocate_mmio(
+                size,
+                alloc,
+                "pci_bridge_window".to_string(),
+                AllocOptions::new()
+                    .prefetchable(prefetchable)
+                    .align(alignment.max(BR_WINDOW_ALIGNMENT)),
+            )
+            .map_err(|e| window_error(&format!("failed to allocate bridge window: {e}")))?;
     } else {
-        // align base to 1MB
-        if base & (BR_WINDOW_ALIGNMENT - 1) != 0 {
-            size += base - (base & BR_WINDOW_MASK);
-            // align size to 1MB
-            if size & (BR_WINDOW_ALIGNMENT - 1) != 0 {
-                size = (size + BR_WINDOW_ALIGNMENT - 1) & BR_WINDOW_MASK;
-            }
-            base &= BR_WINDOW_MASK;
-        }
-        Ok((base, size))
+        let end = base
+            .checked_add(size - 1)
+            .ok_or_else(|| window_error("bridge child range overflow"))?;
+        base &= BR_WINDOW_MASK;
+        size = (end | !BR_WINDOW_MASK)
+            .checked_sub(base)
+            .and_then(|span| span.checked_add(1))
+            .ok_or_else(|| window_error("aligned bridge window size overflow"))?;
     }
+    let range = bridge_window_range(base, size, prefetchable)?.unwrap();
+    // A convex hull spanning low and high MMIO would also decode the RAM hole.
+    if !resources
+        .mmio_pools()
+        .iter()
+        .any(|pool| pool.contains_range(range))
+    {
+        return Err(window_error("bridge window crosses an MMIO pool boundary"));
+    }
+    Ok((base, size))
 }
 
 impl PciDevice for PciBridge {
@@ -359,6 +385,20 @@ impl PciDevice for PciBridge {
         let address = self
             .pci_address
             .expect("allocate_address must be called prior to configure_bridge_window");
+        let mut ordered: Vec<_> = bar_ranges.iter().collect();
+        ordered.sort_by_key(|bar| bar.addr);
+        let mut previous_end = None;
+        for bar in ordered {
+            if bar.size == 0 {
+                return Err(window_error("zero-sized child BAR"));
+            }
+            let range = AddressRange::from_start_and_size(bar.addr, bar.size)
+                .ok_or_else(|| window_error("child BAR address overflow"))?;
+            if previous_end.map_or(false, |end| range.start <= end) {
+                return Err(window_error("overlapping child BARs"));
+            }
+            previous_end = Some(range.end);
+        }
         let mut window_base: u64 = u64::MAX;
         let mut window_size: u64 = 0;
         let mut pref_window_base: u64 = u64::MAX;
@@ -366,7 +406,7 @@ impl PciDevice for PciBridge {
         let hotplug_implemented = self.device.lock().hotplug_implemented();
         let hotplugged = self.device.lock().hotplugged();
 
-        if hotplug_implemented || hotplugged {
+        if (hotplug_implemented || hotplugged) && bar_ranges.is_empty() {
             // If bridge is for children hotplug, get desired bridge window size and reserve
             // it for guest OS use.
             // If bridge is hotplugged into the system, get the desired bridge window size
@@ -389,10 +429,18 @@ impl PciDevice for PciBridge {
             {
                 if prefetchable {
                     pref_window_base = min(pref_window_base, addr);
-                    pref_window_end = max(pref_window_end, addr + size);
+                    pref_window_end = max(
+                        pref_window_end,
+                        addr.checked_add(size)
+                            .ok_or_else(|| window_error("child BAR end overflow"))?,
+                    );
                 } else {
                     window_base = min(window_base, addr);
-                    window_end = max(window_end, addr + size);
+                    window_end = max(
+                        window_end,
+                        addr.checked_add(size)
+                            .ok_or_else(|| window_error("child BAR end overflow"))?,
+                    );
                 }
             }
             if window_end > 0 {
@@ -417,10 +465,13 @@ impl PciDevice for PciBridge {
                 window_base,
                 window_size,
                 if self.hotplug_window_sizes.is_some() {
-                    window_size.next_power_of_two()
+                    window_size
+                        .checked_next_power_of_two()
+                        .ok_or_else(|| window_error("window alignment overflow"))?
                 } else {
                     BR_WINDOW_ALIGNMENT
                 },
+                hotplug_implemented || hotplugged || self.hotplug_window_sizes.is_some(),
             )?;
             window_base = window.0;
             window_size = window.1;
@@ -436,17 +487,27 @@ impl PciDevice for PciBridge {
                 pref_window_base,
                 pref_window_size,
                 if self.hotplug_window_sizes.is_some() {
-                    pref_window_size.next_power_of_two()
+                    pref_window_size
+                        .checked_next_power_of_two()
+                        .ok_or_else(|| window_error("window alignment overflow"))?
                 } else {
                     BR_WINDOW_ALIGNMENT
                 },
+                hotplug_implemented || hotplugged || self.hotplug_window_sizes.is_some(),
             ) {
                 Ok(pref_window) => {
                     pref_window_base = pref_window.0;
                     pref_window_size = pref_window.1;
                 }
                 Err(e) => {
-                    warn!("failed to allocate PCI bridge prefetchable window: {}", e);
+                    if self.hotplug_window_sizes.is_some()
+                        || bar_ranges.iter().any(|bar| bar.prefetchable)
+                    {
+                        return Err(e);
+                    }
+                    warn!("no optional PCI bridge prefetchable window: {}", e);
+                    pref_window_base = 0;
+                    pref_window_size = 0;
                 }
             }
         } else {
@@ -459,12 +520,35 @@ impl PciDevice for PciBridge {
             }
         }
 
-        self.write_bridge_window(
-            window_base as u32,
-            window_size as u32,
-            pref_window_base,
-            pref_window_size,
-        );
+        let memory = bridge_window_range(window_base, window_size, false)?;
+        let prefetch = bridge_window_range(pref_window_base, pref_window_size, true)?;
+        if !hotplugged {
+            if let (Some(memory), Some(prefetch)) = (memory, prefetch) {
+                if memory.overlaps(prefetch) {
+                    return Err(window_error(
+                        "memory and prefetchable bridge windows overlap",
+                    ));
+                }
+            }
+            for (prefetchable, window) in [(false, memory), (true, prefetch)] {
+                let children: Vec<_> = bar_ranges
+                    .iter()
+                    .filter(|bar| bar.prefetchable == prefetchable)
+                    .map(|bar| AddressRange::from_start_and_size(bar.addr, bar.size).unwrap())
+                    .collect();
+                // Empty windows were already reserved by finalize_window().
+                if let Some(window) = window.filter(|_| !children.is_empty()) {
+                    resources
+                        .reserve_mmio_window(window, &children)
+                        .map_err(|e| {
+                            window_error(&format!(
+                                "bridge window conflicts with other resources: {e}"
+                            ))
+                        })?;
+                }
+            }
+        }
+        self.write_bridge_window(window_base, window_size, pref_window_base, pref_window_size)?;
 
         let mut windows = Vec::new();
         if window_size > 0 {
@@ -502,3 +586,317 @@ impl PciDevice for PciBridge {
 }
 
 impl Suspendable for PciBridge {}
+
+#[cfg(test)]
+mod tests {
+    use resources::AddressRange;
+    use resources::SystemAllocatorConfig;
+
+    use super::*;
+    use crate::pci::pcie::pcie_rp::PcieRootPort;
+
+    #[test]
+    fn cold_bridge_window_covers_child_bars() {
+        // VFIO reserves a separate 1 MiB-aligned region for each endpoint.
+        // Two 16 KiB NVMe BARs therefore span 0x104000 bytes, not 0x8000.
+        for (bars, expected_base, expected_size) in [
+            (vec![(0xd000_0000, 0x4000)], 0xd000_0000, 0x10_0000),
+            (
+                vec![(0xd000_0000, 0x4000), (0xd010_0000, 0x4000)],
+                0xd000_0000,
+                0x20_0000,
+            ),
+            (vec![(0xd000_4000, 0x10_0000)], 0xd000_0000, 0x20_0000),
+        ] {
+            let mut resources = SystemAllocator::new(
+                SystemAllocatorConfig {
+                    io: None,
+                    low_mmio: AddressRange::from_start_and_end(0xd000_0000, 0xdfff_ffff),
+                    high_mmio: AddressRange::from_start_and_end(0x1_0000_0000, 0x1_ffff_ffff),
+                    platform_mmio: None,
+                    first_irq: 5,
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+            let (tube, _peer) = Tube::pair().unwrap();
+            let port = Arc::new(Mutex::new(PcieRootPort::new(1, false)));
+            let mut bridge = PciBridge::new(port, tube);
+            bridge.allocate_address(&mut resources).unwrap();
+            let ranges: Vec<_> = bars
+                .into_iter()
+                .map(|(addr, size)| BarRange {
+                    addr,
+                    size,
+                    prefetchable: false,
+                })
+                .collect();
+            let windows = bridge
+                .configure_bridge_window(&mut resources, &ranges)
+                .unwrap();
+            let window = windows.iter().find(|w| !w.prefetchable).unwrap();
+            assert_eq!((window.addr, window.size), (expected_base, expected_size));
+
+            // Verify the actual PCI config registers presented to the guest.
+            let reg = bridge.read_config_register(BR_MEM_REG);
+            let base = u64::from((reg & BR_MEM_BASE_MASK) << BR_MEM_BASE_SHIFT);
+            let end = u64::from(reg & BR_MEM_LIMIT_MASK) + BR_WINDOW_ALIGNMENT;
+            assert_eq!((base, end - base), (expected_base, expected_size));
+            for bar in ranges {
+                assert!(base <= bar.addr && bar.addr + bar.size <= end);
+            }
+        }
+    }
+    fn audit_resources() -> SystemAllocator {
+        SystemAllocator::new(
+            SystemAllocatorConfig {
+                io: None,
+                low_mmio: AddressRange::from_start_and_end(0xd000_0000, 0xffff_ffff),
+                high_mmio: AddressRange::from_start_and_end(0x1_0000_0000, 0x3f_ffff_ffff),
+                platform_mmio: None,
+                first_irq: 5,
+            },
+            None,
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn audit_bridge(resources: &mut SystemAllocator, hotplug: bool) -> PciBridge {
+        let (tube, _peer) = Tube::pair().unwrap();
+        let port = Arc::new(Mutex::new(PcieRootPort::new(1, hotplug)));
+        let mut bridge = PciBridge::new(port, tube);
+        bridge.allocate_address(resources).unwrap();
+        bridge
+    }
+
+    #[test]
+    fn bar_audit_window_ends_at_4g() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [BarRange {
+            addr: 0xffff_c000,
+            size: 0x4000,
+            prefetchable: false,
+        }];
+        bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .unwrap();
+        assert_eq!(bridge.read_config_register(BR_MEM_REG), 0xfff0_fff0);
+    }
+
+    #[test]
+    fn bar_audit_rejects_nonprefetchable_above_4g() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [BarRange {
+            addr: 0x1_0000_0000,
+            size: 0x4000,
+            prefetchable: false,
+        }];
+        assert!(bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .is_err());
+    }
+
+    #[test]
+    fn bar_audit_rejects_overlapping_children() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [
+            BarRange {
+                addr: 0xd000_0000,
+                size: 0x8000,
+                prefetchable: false,
+            },
+            BarRange {
+                addr: 0xd000_4000,
+                size: 0x4000,
+                prefetchable: false,
+            },
+        ];
+        assert!(bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .is_err());
+    }
+
+    #[test]
+    fn bar_audit_rejects_wrapping_child_range() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [BarRange {
+            addr: u64::MAX - 0x1fff,
+            size: 0x4000,
+            prefetchable: true,
+        }];
+        assert!(bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .is_err());
+    }
+
+    #[test]
+    fn bar_audit_rejects_prefetch_window_crossing_ram_gap() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [
+            BarRange {
+                addr: 0xd000_0000,
+                size: 0x4000,
+                prefetchable: true,
+            },
+            BarRange {
+                addr: 0x20_0000_0000,
+                size: 0x4000,
+                prefetchable: true,
+            },
+        ];
+        assert!(bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .is_err());
+    }
+
+    #[test]
+    fn bar_audit_hotplug_reservation_failure_is_error() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, true);
+        bridge.set_hotplug_window_sizes(32 << 20, 1 << 40);
+        assert!(bridge.configure_bridge_window(&mut resources, &[]).is_err());
+    }
+
+    #[test]
+    fn bar_audit_hotplug_p40_windows() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, true);
+        bridge.set_hotplug_window_sizes(32 << 20, 64 << 30);
+        let windows = bridge.configure_bridge_window(&mut resources, &[]).unwrap();
+        let pref = windows.iter().find(|w| w.prefetchable).unwrap();
+        assert_eq!(pref.addr % (64 << 30), 0);
+        assert_eq!(pref.size, 64 << 30);
+        let reg = bridge.read_config_register(BR_PREF_MEM_LOW_REG);
+        let base = (u64::from(bridge.read_config_register(BR_PREF_MEM_BASE_HIGH_REG)) << 32)
+            | u64::from((reg & BR_MEM_BASE_MASK) << BR_MEM_BASE_SHIFT);
+        let end = (u64::from(bridge.read_config_register(BR_PREF_MEM_LIMIT_HIGH_REG)) << 32)
+            | u64::from(reg & BR_MEM_LIMIT_MASK)
+            | (BR_WINDOW_ALIGNMENT - 1);
+        assert_eq!((base, end), (pref.addr, pref.addr + pref.size - 1));
+    }
+
+    #[test]
+    fn bar_audit_nested_bridge_windows_cover_descendants() {
+        let mut resources = audit_resources();
+        let mut child = audit_bridge(&mut resources, false);
+        let ranges = [
+            BarRange {
+                addr: 0xd000_0000,
+                size: 0x4000,
+                prefetchable: false,
+            },
+            BarRange {
+                addr: 0xd010_0000,
+                size: 0x4000,
+                prefetchable: false,
+            },
+        ];
+        let windows = child
+            .configure_bridge_window(&mut resources, &ranges)
+            .unwrap();
+        let (tube, _peer) = Tube::pair().unwrap();
+        let port = Arc::new(Mutex::new(PcieRootPort::new(2, false)));
+        let mut parent = PciBridge::new(port, tube);
+        parent.allocate_address(&mut resources).unwrap();
+        let parent_windows = parent
+            .configure_bridge_window(&mut resources, &windows)
+            .unwrap();
+        for child in windows {
+            assert!(parent_windows
+                .iter()
+                .any(|parent| parent.prefetchable == child.prefetchable
+                    && parent.addr <= child.addr
+                    && child.addr + child.size <= parent.addr + parent.size));
+        }
+    }
+
+    #[test]
+    fn bar_audit_prefetch_registers_cover_upper_32_bits() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [
+            BarRange {
+                addr: 0x10_0000_0000,
+                size: 32 << 30,
+                prefetchable: true,
+            },
+            BarRange {
+                addr: 0x18_0000_0000,
+                size: 32 << 20,
+                prefetchable: true,
+            },
+        ];
+        bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .unwrap();
+        let low = bridge.read_config_register(BR_PREF_MEM_LOW_REG);
+        let start = (u64::from(bridge.read_config_register(BR_PREF_MEM_BASE_HIGH_REG)) << 32)
+            | u64::from((low & BR_MEM_BASE_MASK) << BR_MEM_BASE_SHIFT);
+        let end = (u64::from(bridge.read_config_register(BR_PREF_MEM_LIMIT_HIGH_REG)) << 32)
+            | u64::from(low & BR_MEM_LIMIT_MASK)
+            | (BR_WINDOW_ALIGNMENT - 1);
+        assert_eq!(start, ranges[0].addr);
+        assert_eq!(end, ranges[1].addr + ranges[1].size - 1);
+    }
+
+    #[test]
+    fn bar_audit_memory_and_prefetch_hulls_must_not_overlap() {
+        let mut resources = audit_resources();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [
+            BarRange {
+                addr: 0xd000_0000,
+                size: 4096,
+                prefetchable: false,
+            },
+            BarRange {
+                addr: 0xd010_0000,
+                size: 4096,
+                prefetchable: true,
+            },
+            BarRange {
+                addr: 0xd020_0000,
+                size: 4096,
+                prefetchable: false,
+            },
+        ];
+        assert!(bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .is_err());
+    }
+
+    #[test]
+    fn bar_audit_unused_prefetch_window_is_disabled_when_pool_full() {
+        let mut resources = SystemAllocator::new(
+            SystemAllocatorConfig {
+                io: None,
+                low_mmio: AddressRange::from_start_and_end(0xd000_0000, 0xd00f_ffff),
+                high_mmio: AddressRange::empty(),
+                platform_mmio: None,
+                first_irq: 5,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut bridge = audit_bridge(&mut resources, false);
+        let ranges = [BarRange {
+            addr: 0xd000_0000,
+            size: 16384,
+            prefetchable: false,
+        }];
+        let windows = bridge
+            .configure_bridge_window(&mut resources, &ranges)
+            .unwrap();
+        assert_eq!(windows.len(), 1);
+        let low = bridge.read_config_register(BR_PREF_MEM_LOW_REG);
+        assert!((low & BR_MEM_BASE_MASK) << BR_MEM_BASE_SHIFT > low & BR_MEM_LIMIT_MASK);
+    }
+}

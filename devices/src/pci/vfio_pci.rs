@@ -464,26 +464,14 @@ impl VfioResourceAllocator {
             return Err(PciDeviceError::BadAlignment);
         }
 
-        // finds first region matching alignment and size.
-        let region = self.regions.iter().find(|range| {
-            match range.start % alignment {
-                0 => range.start.checked_add(size - 1),
-                r => range.start.checked_add(size - 1 + alignment - r),
-            }
-            .map_or(false, |end| end <= range.end)
+        let region = self.regions.iter().find_map(|slot| {
+            let padding = slot.start.wrapping_neg() & (alignment - 1);
+            let start = slot.start.checked_add(padding)?;
+            let range = AddressRange::from_start_and_size(start, size)?;
+            slot.contains_range(range).then_some((*slot, range))
         });
-
         match region {
-            Some(&slot) => {
-                let start = match slot.start % alignment {
-                    0 => slot.start,
-                    r => slot.start + alignment - r,
-                };
-                let end = start + size - 1;
-                let range = AddressRange::from_start_and_end(start, end);
-
-                self.internal_allocate_from_slot(slot, range)
-            }
+            Some((slot, range)) => self.internal_allocate_from_slot(slot, range),
             None => Err(PciDeviceError::OutOfSpace),
         }
     }
@@ -504,6 +492,245 @@ impl VfioResourceAllocator {
         }
         Ok(())
     }
+}
+
+fn bar_from_probe(index: usize, low: u32, upper: u32) -> Option<PciBarConfiguration> {
+    let rom = index == VFIO_PCI_ROM_REGION_INDEX as usize;
+    let io = !rom && low & 1 != 0;
+    let bits64 = !rom && low & 7 == 4;
+    let mask = low
+        & if rom {
+            0xffff_f800
+        } else if io {
+            0xffff_fffc
+        } else {
+            0xffff_fff0
+        };
+    if mask == 0 && !bits64 {
+        return None;
+    }
+    let size = if bits64 {
+        (!(u64::from(upper) << 32 | u64::from(mask))).checked_add(1)?
+    } else {
+        u64::from((!mask).wrapping_add(1))
+    };
+    if size == 0 {
+        return None;
+    }
+    Some(PciBarConfiguration::new(
+        index,
+        size,
+        if io {
+            PciBarRegionType::IoRegion
+        } else if bits64 {
+            PciBarRegionType::Memory64BitRegion
+        } else {
+            PciBarRegionType::Memory32BitRegion
+        },
+        if !rom && !io && low & 8 != 0 {
+            PciBarPrefetchable::Prefetchable
+        } else {
+            PciBarPrefetchable::NotPrefetchable
+        },
+    ))
+}
+
+fn bar_address_after_write(bar: &PciBarConfiguration, reg_idx: usize, value: u32) -> Option<u64> {
+    if reg_idx == bar.reg_index() {
+        let mask = if bar.is_expansion_rom() {
+            0xffff_f800
+        } else {
+            0xffff_fff0
+        };
+        let low = u64::from(value & mask) & !(bar.size() - 1);
+        Some(if bar.is_64bit_memory() {
+            (bar.address() & !u64::from(u32::MAX)) | low
+        } else {
+            low
+        })
+    } else if bar.is_64bit_memory() && reg_idx == bar.reg_index() + 1 {
+        // A 64-bit BAR can start at an odd BAR index too.
+        Some(((u64::from(value) << 32) | (bar.address() & u64::from(u32::MAX))) & !(bar.size() - 1))
+    } else {
+        None
+    }
+}
+
+// The type-1 bridges used here advertise a 64-bit prefetchable window.
+// Match Linux pbus_select_window_for_type(): 32-bit prefetchable BARs use
+// the non-prefetchable window, keeping the high window exclusively 64-bit.
+fn uses_prefetch_window(bar: &PciBarConfiguration) -> bool {
+    bar.is_prefetchable() && bar.is_64bit_memory()
+}
+
+fn validate_memory_bars(bars: &[PciBarConfiguration]) -> Result<(), PciDeviceError> {
+    for bar in bars {
+        if !bar.is_memory() || !bar.size().is_power_of_two() {
+            return Err(PciDeviceError::BadAlignment);
+        }
+        if !bar.is_64bit_memory() && bar.size() > (1u64 << 32) {
+            return Err(PciDeviceError::OutOfSpace);
+        }
+    }
+    Ok(())
+}
+
+fn allocate_root_bars(
+    bars: &[PciBarConfiguration],
+    address: PciAddress,
+    hotplug: bool,
+    resources: &mut SystemAllocator,
+) -> Result<(Vec<PciBarConfiguration>, Vec<BarRange>), PciDeviceError> {
+    validate_memory_bars(bars)?;
+    let mut allocated = Vec::new();
+    let result = (|| {
+        let mut assigned = Vec::new();
+        let mut ranges = Vec::new();
+        for bar in bars {
+            let base = if hotplug {
+                0
+            } else {
+                let id = Alloc::PciBar {
+                    bus: address.bus,
+                    dev: address.dev,
+                    func: address.func,
+                    bar: bar.bar_index() as u8,
+                };
+                let base = resources
+                    .allocate_mmio(
+                        bar.size(),
+                        id,
+                        "vfio_bar".to_string(),
+                        AllocOptions::new()
+                            .prefetchable(bar.is_prefetchable())
+                            .max_address(if bar.is_64bit_memory() {
+                                u64::MAX
+                            } else {
+                                u32::MAX.into()
+                            })
+                            .align(bar.size()),
+                    )
+                    .map_err(|e| PciDeviceError::IoAllocationFailed(bar.size(), e))?;
+                allocated.push(id);
+                ranges.push(BarRange {
+                    addr: base,
+                    size: bar.size(),
+                    prefetchable: bar.is_prefetchable(),
+                });
+                base
+            };
+            assigned.push(bar.set_address(base));
+        }
+        Ok((assigned, ranges))
+    })();
+    if result.is_err() {
+        for id in allocated {
+            let _ = resources.mmio_allocator_any().release(id);
+        }
+    }
+    result
+}
+
+fn allocate_nonroot_bars(
+    bars: &[PciBarConfiguration],
+    address: PciAddress,
+    hotplug: bool,
+    protected_windows: Option<[AddressRange; 2]>,
+    resources: &mut SystemAllocator,
+) -> Result<(Vec<PciBarConfiguration>, Vec<BarRange>), PciDeviceError> {
+    const BR_WINDOW_ALIGNMENT: u64 = 1 << 20;
+    validate_memory_bars(bars)?;
+    // Ordinary hotplug exposes unassigned BARs; offsets in a packed layout are
+    // not addresses and must not appear as already-assigned guest resources.
+    if hotplug && protected_windows.is_none() {
+        return Ok((
+            bars.iter().map(|bar| bar.set_address(0)).collect(),
+            Vec::new(),
+        ));
+    }
+    let mut sorted = bars.to_vec();
+    sorted.sort_by_key(|bar| Reverse(bar.size()));
+    let mut groups: [Vec<PciBarConfiguration>; 2] = [Vec::new(), Vec::new()];
+    let mut sizes = [0u64; 2];
+    let mut alignments = [BR_WINDOW_ALIGNMENT; 2];
+    for bar in sorted {
+        let i = usize::from(uses_prefetch_window(&bar));
+        // Descending powers of two pack without holes from offset zero.
+        let offset = sizes[i];
+        sizes[i] = offset
+            .checked_add(bar.size())
+            .ok_or(PciDeviceError::OutOfSpace)?;
+        alignments[i] = max(alignments[i], bar.size());
+        groups[i].push(bar.set_address(offset));
+    }
+    let mut allocated = Vec::new();
+    let result = (|| {
+        let mut assigned = Vec::new();
+        let mut ranges = Vec::new();
+        for i in 0..2 {
+            if groups[i].is_empty() {
+                continue;
+            }
+            let base = if let Some(windows) = protected_windows {
+                let mut allocator = VfioResourceAllocator::new(windows[i])?;
+                allocator.allocate_with_align(sizes[i], alignments[i])?
+            } else {
+                let size = sizes[i]
+                    .checked_add(BR_WINDOW_ALIGNMENT - 1)
+                    .ok_or(PciDeviceError::OutOfSpace)?
+                    & !(BR_WINDOW_ALIGNMENT - 1);
+                let id = if i == 0 {
+                    Alloc::PciBridgeWindow {
+                        bus: address.bus,
+                        dev: address.dev,
+                        func: address.func,
+                    }
+                } else {
+                    Alloc::PciBridgePrefetchWindow {
+                        bus: address.bus,
+                        dev: address.dev,
+                        func: address.func,
+                    }
+                };
+                let base = resources
+                    .mmio_allocator(if i == 0 {
+                        MmioType::Low
+                    } else {
+                        MmioType::High
+                    })
+                    .allocate_with_align(size, id, "vfio_bar_window".to_string(), alignments[i])
+                    .map_err(|e| PciDeviceError::IoAllocationFailed(size, e))?;
+                allocated.push(id);
+                base
+            };
+            let end = base
+                .checked_add(sizes[i] - 1)
+                .ok_or(PciDeviceError::OutOfSpace)?;
+            // A conventional bridge's non-prefetchable aperture is 32-bit,
+            // even when an endpoint's non-prefetchable BAR supports 64 bits.
+            if i == 0 && end > u32::MAX as u64 {
+                return Err(PciDeviceError::OutOfSpace);
+            }
+            for bar in &groups[i] {
+                let addr = base
+                    .checked_add(bar.address())
+                    .ok_or(PciDeviceError::OutOfSpace)?;
+                assigned.push(bar.set_address(addr));
+                ranges.push(BarRange {
+                    addr,
+                    size: bar.size(),
+                    prefetchable: i == 1,
+                });
+            }
+        }
+        Ok((assigned, ranges))
+    })();
+    if result.is_err() {
+        for id in allocated {
+            let _ = resources.mmio_allocator_any().release(id);
+        }
+    }
+    result
 }
 
 struct VfioPciWorker {
@@ -1440,63 +1667,36 @@ impl VfioPciDevice {
 
     fn collect_bars(&mut self) -> Vec<PciBarConfiguration> {
         let mut i = VFIO_PCI_BAR0_REGION_INDEX;
-        let mut mem_bars: Vec<PciBarConfiguration> = Vec::new();
-
+        let mut mem_bars = Vec::new();
         while i <= VFIO_PCI_ROM_REGION_INDEX {
-            let mut low: u32 = 0xffffffff;
-            let offset: u32 = if i == VFIO_PCI_ROM_REGION_INDEX {
+            let offset = if i == VFIO_PCI_ROM_REGION_INDEX {
                 0x30
             } else {
                 0x10 + i * 4
             };
-            self.config.write_config(low, offset);
-            low = self.config.read_config(offset);
-
-            let low_flag = low & 0xf;
-            let is_64bit = low_flag & 0x4 == 0x4;
-            if (low_flag & 0x1 == 0 || i == VFIO_PCI_ROM_REGION_INDEX) && low != 0 {
-                let mut upper: u32 = 0xffffffff;
-                if is_64bit {
-                    self.config.write_config(upper, offset + 4);
-                    upper = self.config.read_config(offset + 4);
-                }
-
-                low &= 0xffff_fff0;
-                let mut size: u64 = u64::from(upper);
-                size <<= 32;
-                size |= u64::from(low);
-                size = !size + 1;
-                let region_type = if is_64bit {
-                    PciBarRegionType::Memory64BitRegion
-                } else {
-                    PciBarRegionType::Memory32BitRegion
-                };
-                let prefetch = if low_flag & 0x8 == 0x8 {
-                    PciBarPrefetchable::Prefetchable
-                } else {
-                    PciBarPrefetchable::NotPrefetchable
-                };
-                mem_bars.push(PciBarConfiguration::new(
-                    i as usize,
-                    size,
-                    region_type,
-                    prefetch,
-                ));
-            } else if low_flag & 0x1 == 0x1 {
-                let size = !(low & 0xffff_fffc) + 1;
-                self.io_regions.push(PciBarConfiguration::new(
-                    i as usize,
-                    size.into(),
-                    PciBarRegionType::IoRegion,
-                    PciBarPrefetchable::NotPrefetchable,
-                ));
-            }
-
-            if is_64bit {
-                i += 2;
+            let original: u32 = self.config.read_config(offset);
+            self.config.write_config(u32::MAX, offset);
+            let low: u32 = self.config.read_config(offset);
+            // Bits 2:1 describe the width only for memory BARs, not IO or ROM.
+            let is_64bit = i != VFIO_PCI_ROM_REGION_INDEX && low & 0x7 == 0x4;
+            let upper = if is_64bit {
+                let saved: u32 = self.config.read_config(offset + 4);
+                self.config.write_config(u32::MAX, offset + 4);
+                let value: u32 = self.config.read_config(offset + 4);
+                self.config.write_config(saved, offset + 4);
+                value
             } else {
-                i += 1;
+                u32::MAX
+            };
+            self.config.write_config(original, offset);
+            if let Some(bar) = bar_from_probe(i as usize, low, upper) {
+                if bar.is_io() {
+                    self.io_regions.push(bar);
+                } else {
+                    mem_bars.push(bar);
+                }
             }
+            i += if is_64bit { 2 } else { 1 };
         }
         mem_bars
     }
@@ -1512,7 +1712,12 @@ impl VfioPciDevice {
         self.mmio_regions.push(mmio_region.set_address(bar_addr));
 
         let val: u32 = self.config.read_config(offset);
-        let low = ((bar_addr & !0xf) as u32) | (val & 0xf);
+        let low = if bar_info.is_expansion_rom() {
+            // A ROM has an enable bit, not the memory BAR type/prefetch flags.
+            (bar_addr as u32 & 0xffff_f800) | (val & 1)
+        } else {
+            ((bar_addr & !0xf) as u32) | (val & 0xf)
+        };
         self.config.write_config(low, offset);
         if bar_info.is_64bit_memory() {
             let upper = (bar_addr >> 32) as u32;
@@ -1525,41 +1730,10 @@ impl VfioPciDevice {
         mem_bars: &[PciBarConfiguration],
         resources: &mut SystemAllocator,
     ) -> Result<Vec<BarRange>, PciDeviceError> {
-        let address = self.pci_address.unwrap();
-        let mut ranges: Vec<BarRange> = Vec::new();
-        for mem_bar in mem_bars {
-            let bar_size = mem_bar.size();
-            let mut bar_addr: u64 = 0;
-            // Don't allocate mmio for hotplug device, OS will allocate it from
-            // its parent's bridge window.
-            if !self.hotplug {
-                bar_addr = resources
-                    .allocate_mmio(
-                        bar_size,
-                        Alloc::PciBar {
-                            bus: address.bus,
-                            dev: address.dev,
-                            func: address.func,
-                            bar: mem_bar.bar_index() as u8,
-                        },
-                        "vfio_bar".to_string(),
-                        AllocOptions::new()
-                            .prefetchable(mem_bar.is_prefetchable())
-                            .max_address(if mem_bar.is_64bit_memory() {
-                                u64::MAX
-                            } else {
-                                u32::MAX.into()
-                            })
-                            .align(bar_size),
-                    )
-                    .map_err(|e| PciDeviceError::IoAllocationFailed(bar_size, e))?;
-                ranges.push(BarRange {
-                    addr: bar_addr,
-                    size: bar_size,
-                    prefetchable: mem_bar.is_prefetchable(),
-                });
-            }
-            self.configure_barmem(mem_bar, bar_addr);
+        let (bars, ranges) =
+            allocate_root_bars(mem_bars, self.pci_address.unwrap(), self.hotplug, resources)?;
+        for bar in bars {
+            self.configure_barmem(&bar, bar.address());
         }
         Ok(ranges)
     }
@@ -1569,145 +1743,16 @@ impl VfioPciDevice {
         mem_bars: &mut [PciBarConfiguration],
         resources: &mut SystemAllocator,
     ) -> Result<Vec<BarRange>, PciDeviceError> {
-        const NON_PREFETCHABLE: usize = 0;
-        const PREFETCHABLE: usize = 1;
-        const ARRAY_SIZE: usize = 2;
-        let mut membars: [Vec<PciBarConfiguration>; ARRAY_SIZE] = [Vec::new(), Vec::new()];
-        let mut allocator: [VfioResourceAllocator; ARRAY_SIZE] = [
-            match VfioResourceAllocator::new(AddressRange::from_start_and_end(0, u32::MAX as u64)) {
-                Ok(a) => a,
-                Err(e) => {
-                    error!(
-                        "{} init nonroot VfioResourceAllocator failed: {}",
-                        self.debug_label(),
-                        e
-                    );
-                    return Err(e);
-                }
-            },
-            match VfioResourceAllocator::new(AddressRange::from_start_and_end(0, u64::MAX)) {
-                Ok(a) => a,
-                Err(e) => {
-                    error!(
-                        "{} init nonroot VfioResourceAllocator failed: {}",
-                        self.debug_label(),
-                        e
-                    );
-                    return Err(e);
-                }
-            },
-        ];
-        let mut memtype: [MmioType; ARRAY_SIZE] = [MmioType::Low, MmioType::High];
-        // the window must be 1M-aligned as per the PCI spec
-        let mut window_sz: [u64; ARRAY_SIZE] = [0; 2];
-        let mut alignment: [u64; ARRAY_SIZE] = [0x100000; 2];
-
-        // Descend by bar size, this could reduce allocated size for all the bars.
-        mem_bars.sort_by_key(|a| Reverse(a.size()));
-        for mem_bar in mem_bars {
-            let prefetchable = mem_bar.is_prefetchable();
-            let is_64bit = mem_bar.is_64bit_memory();
-
-            // if one prefetchable bar is 32bit, all the prefetchable bars should be in Low MMIO,
-            // as all the prefetchable bars should be in one region
-            if prefetchable && !is_64bit {
-                memtype[PREFETCHABLE] = MmioType::Low;
-            }
-            let i = if prefetchable {
-                PREFETCHABLE
-            } else {
-                NON_PREFETCHABLE
-            };
-            let bar_size = mem_bar.size();
-            let start = match allocator[i].allocate_with_align(bar_size, bar_size) {
-                Ok(s) => s,
-                Err(e) => {
-                    error!(
-                        "{} nonroot allocate_wit_align failed: {}",
-                        self.debug_label(),
-                        e
-                    );
-                    return Err(e);
-                }
-            };
-            window_sz[i] = max(window_sz[i], start + bar_size);
-            alignment[i] = max(alignment[i], bar_size);
-            let mem_info = (*mem_bar).set_address(start);
-            membars[i].push(mem_info);
-        }
-
-        let address = self.pci_address.unwrap();
-        let mut ranges: Vec<BarRange> = Vec::new();
-        for (index, bars) in membars.iter().enumerate() {
-            if bars.is_empty() {
-                continue;
-            }
-
-            let i = if index == 1 {
-                PREFETCHABLE
-            } else {
-                NON_PREFETCHABLE
-            };
-            let mut window_addr: u64 = 0;
-            // Protected hotplug publishes final GPAs before guest enumeration.
-            // Other hotplug devices still let the guest allocate their BARs.
-            if let Some(windows) = self.protected_hotplug_windows {
-                let window = windows[i];
-                let mut allocator = VfioResourceAllocator::new(window)?;
-                window_addr = allocator.allocate_with_align(window_sz[i], alignment[i])?;
-                for mem_info in bars {
-                    let bar_addr = window_addr + mem_info.address();
-                    if !mem_info.is_64bit_memory()
-                        && bar_addr + mem_info.size() - 1 > u32::MAX as u64
-                    {
-                        return Err(PciDeviceError::PciBusWindowAllocationFailure(
-                            "32-bit protected BAR exceeds low MMIO".to_string(),
-                        ));
-                    }
-                    ranges.push(BarRange {
-                        addr: bar_addr,
-                        size: mem_info.size(),
-                        prefetchable: mem_info.is_prefetchable(),
-                    });
-                }
-            } else if !self.hotplug {
-                window_sz[i] = (window_sz[i] + 0xfffff) & !0xfffff;
-                let alloc = if i == NON_PREFETCHABLE {
-                    Alloc::PciBridgeWindow {
-                        bus: address.bus,
-                        dev: address.dev,
-                        func: address.func,
-                    }
-                } else {
-                    Alloc::PciBridgePrefetchWindow {
-                        bus: address.bus,
-                        dev: address.dev,
-                        func: address.func,
-                    }
-                };
-                window_addr = resources
-                    .mmio_allocator(memtype[i])
-                    .allocate_with_align(
-                        window_sz[i],
-                        alloc,
-                        "vfio_bar_window".to_string(),
-                        alignment[i],
-                    )
-                    .map_err(|e| PciDeviceError::IoAllocationFailed(window_sz[i], e))?;
-                for mem_info in bars {
-                    let bar_addr = window_addr + mem_info.address();
-                    ranges.push(BarRange {
-                        addr: bar_addr,
-                        size: mem_info.size(),
-                        prefetchable: mem_info.is_prefetchable(),
-                    });
-                }
-            }
-
-            for mem_info in bars {
-                let bar_addr = window_addr + mem_info.address();
-                self.configure_barmem(mem_info, bar_addr);
-            }
+        let (bars, ranges) = allocate_nonroot_bars(
+            mem_bars,
+            self.pci_address.unwrap(),
+            self.hotplug,
+            self.protected_hotplug_windows,
+            resources,
+        )?;
+        // Do not program any BAR until both window allocations have succeeded.
+        for bar in bars {
+            self.configure_barmem(&bar, bar.address());
         }
         Ok(ranges)
     }
@@ -2039,38 +2084,21 @@ impl PciDevice for VfioPciDevice {
             && data[0] & PCI_COMMAND_MEMORY == PCI_COMMAND_MEMORY
         {
             self.commit_bars_mmap();
-        } else if (0x10..=0x24).contains(&start) && data.len() == 4 {
-            let bar_idx = (start as u32 - 0x10) / 4;
-            let value: [u8; 4] = [data[0], data[1], data[2], data[3]];
-            let val = u32::from_le_bytes(value);
+        } else if ((0x10..=0x24).contains(&start) || start == 0x30)
+            && start % 4 == 0
+            && data.len() == 4
+        {
+            let written = u32::from_le_bytes(data.try_into().unwrap());
+            // A sizing probe changes readback masks, not the live BAR address.
+            if written == u32::MAX || (start == 0x30 && written == u32::MAX - 1) {
+                return;
+            }
+            let val: u32 = self.config.read_config(start as u32);
             let mut modify = false;
             for region in self.mmio_regions.iter_mut() {
-                if region.bar_index() == bar_idx as usize {
-                    let old_addr = region.address();
-                    let new_addr = val & 0xFFFFFFF0;
-                    if !region.is_64bit_memory() && (old_addr as u32) != new_addr {
-                        // Change 32bit bar address
-                        *region = region.set_address(u64::from(new_addr));
-                        modify = true;
-                    } else if region.is_64bit_memory() && (old_addr as u32) != new_addr {
-                        // Change 64bit bar low address
-                        *region =
-                            region.set_address(u64::from(new_addr) | ((old_addr >> 32) << 32));
-                        modify = true;
-                    }
-                    break;
-                } else if region.is_64bit_memory()
-                    && ((bar_idx % 2) == 1)
-                    && (region.bar_index() + 1 == bar_idx as usize)
-                {
-                    // Change 64bit bar high address
-                    let old_addr = region.address();
-                    if val != (old_addr >> 32) as u32 {
-                        let mut new_addr = (u64::from(val)) << 32;
-                        new_addr |= old_addr & 0xFFFFFFFF;
-                        *region = region.set_address(new_addr);
-                        modify = true;
-                    }
+                if let Some(addr) = bar_address_after_write(region, reg_idx, val) {
+                    modify = addr != region.address();
+                    *region = region.set_address(addr);
                     break;
                 }
             }
@@ -2417,5 +2445,564 @@ mod tests {
         let mut iter = memory.regions.iter();
         assert_eq!(iter.next(), Some(&AddressRange::from_start_and_end(32, 35)));
         assert_eq!(iter.next(), Some(&AddressRange::from_start_and_end(76, 95)));
+    }
+
+    fn audit_resources() -> resources::SystemAllocator {
+        resources::SystemAllocator::new(
+            resources::SystemAllocatorConfig {
+                io: None,
+                low_mmio: AddressRange::from_start_and_end(0xd000_0000, 0xffff_ffff),
+                high_mmio: AddressRange::from_start_and_end(0x10_0000_0000, 0x3f_ffff_ffff),
+                platform_mmio: None,
+                first_irq: 5,
+            },
+            None,
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn audit_bar(index: usize, size: u64, bits64: bool, pref: bool) -> super::PciBarConfiguration {
+        super::PciBarConfiguration::new(
+            index,
+            size,
+            if bits64 {
+                super::PciBarRegionType::Memory64BitRegion
+            } else {
+                super::PciBarRegionType::Memory32BitRegion
+            },
+            if pref {
+                super::PciBarPrefetchable::Prefetchable
+            } else {
+                super::PciBarPrefetchable::NotPrefetchable
+            },
+        )
+    }
+
+    fn audit_address(bus: u8, func: u8) -> super::PciAddress {
+        super::PciAddress::new(0, bus.into(), 0, func.into()).unwrap()
+    }
+
+    fn audit_bridge(bus: u8) -> crate::PciBridge {
+        use super::super::PciDevice;
+        let (_, tube) = base::Tube::pair().unwrap();
+        let port = std::sync::Arc::new(sync::Mutex::new(crate::PcieRootPort::new(bus, false)));
+        let mut bridge = crate::PciBridge::new(port, tube);
+        bridge.allocate_address(&mut audit_resources()).unwrap();
+        bridge
+    }
+
+    #[test]
+    fn bar_audit_root_width_alignment_and_rollback() {
+        let mut resources = audit_resources();
+        let bars = [
+            audit_bar(0, 16 << 20, false, true),
+            audit_bar(2, 32 << 30, true, true),
+            audit_bar(4, 16384, true, false),
+        ];
+        let (assigned, ranges) =
+            super::allocate_root_bars(&bars, audit_address(0, 0), false, &mut resources).unwrap();
+        assert_eq!(assigned.len(), 3);
+        assert_eq!(ranges.len(), 3);
+        assert!(assigned[0].address() + assigned[0].size() <= 1 << 32);
+        assert!(assigned[1].address() >= 1 << 32);
+        for bar in &assigned {
+            assert_eq!(bar.address() % bar.size(), 0);
+        }
+        let bars = [
+            audit_bar(0, 4096, false, false),
+            audit_bar(2, 1 << 50, true, true),
+        ];
+        assert!(
+            super::allocate_root_bars(&bars, audit_address(0, 1), false, &mut resources).is_err()
+        );
+        assert!(resources
+            .mmio_allocator_any()
+            .get(&resources::Alloc::PciBar {
+                bus: 0,
+                dev: 0,
+                func: 1,
+                bar: 0
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn bar_audit_two_nvme_functions_share_bridge() {
+        use super::super::PciDevice;
+        let mut resources = audit_resources();
+        let bars = [audit_bar(0, 16384, true, false)];
+        let mut ranges = Vec::new();
+        for func in 0..2 {
+            let (assigned, r) = super::allocate_nonroot_bars(
+                &bars,
+                audit_address(1, func),
+                false,
+                None,
+                &mut resources,
+            )
+            .unwrap();
+            assert_eq!(
+                assigned[0].address(),
+                0xd000_0000 + u64::from(func) * (1 << 20)
+            );
+            ranges.extend(r);
+        }
+        let windows = audit_bridge(1)
+            .configure_bridge_window(&mut resources, &ranges)
+            .unwrap();
+        assert_eq!(windows[0].addr, 0xd000_0000);
+        assert_eq!(windows[0].size, 2 << 20);
+        for range in ranges {
+            assert!(
+                windows[0].addr <= range.addr
+                    && range.addr + range.size <= windows[0].addr + windows[0].size
+            );
+        }
+    }
+
+    #[test]
+    fn bar_audit_mixed_prefetch_widths_across_endpoints() {
+        use super::super::PciDevice;
+        let mut resources = audit_resources();
+        let mut ranges = Vec::new();
+        for (func, bars) in [
+            vec![
+                audit_bar(0, 1 << 20, false, true),
+                audit_bar(2, 4096, true, false),
+            ],
+            vec![audit_bar(0, 32 << 20, true, true)],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (assigned, r) = super::allocate_nonroot_bars(
+                bars,
+                audit_address(1, func as u8),
+                false,
+                None,
+                &mut resources,
+            )
+            .unwrap();
+            if func == 0 {
+                assert!(assigned[0].is_prefetchable()); // BAR property stays intact.
+                assert!(r
+                    .iter()
+                    .all(|r| !r.prefetchable && r.addr + r.size <= 1 << 32));
+            } else {
+                assert!(r[0].prefetchable && r[0].addr >= 1 << 32);
+            }
+            ranges.extend(r);
+        }
+        let windows = audit_bridge(1)
+            .configure_bridge_window(&mut resources, &ranges)
+            .unwrap();
+        assert!(windows.iter().any(|w| w.prefetchable));
+        for range in ranges {
+            assert!(windows.iter().any(|w| w.prefetchable == range.prefetchable
+                && w.addr <= range.addr
+                && range.addr + range.size <= w.addr + w.size));
+        }
+    }
+
+    #[test]
+    fn bar_audit_bridge_padding_not_reused_by_sibling() {
+        use super::super::PciDevice;
+        let mut resources = audit_resources();
+        let mut ranges = Vec::new();
+        for (func, size) in [(0, 1 << 20), (1, 16 << 20)] {
+            let (_, r) = super::allocate_nonroot_bars(
+                &[audit_bar(0, size, false, false)],
+                audit_address(1, func),
+                false,
+                None,
+                &mut resources,
+            )
+            .unwrap();
+            ranges.extend(r);
+        }
+        let windows = audit_bridge(1)
+            .configure_bridge_window(&mut resources, &ranges)
+            .unwrap();
+        assert_eq!(windows[0].size, 32 << 20);
+        let (_, later) = super::allocate_nonroot_bars(
+            &[audit_bar(0, 1 << 20, false, false)],
+            audit_address(2, 0),
+            false,
+            None,
+            &mut resources,
+        )
+        .unwrap();
+        assert!(later[0].addr >= windows[0].addr + windows[0].size);
+        audit_bridge(2)
+            .configure_bridge_window(&mut resources, &later)
+            .unwrap();
+    }
+
+    #[test]
+    fn bar_audit_ordinary_hotplug_leaves_every_bar_unassigned() {
+        let bars = [
+            audit_bar(0, 16 << 20, false, false),
+            audit_bar(2, 4096, true, false),
+            audit_bar(4, 32 << 20, true, true),
+        ];
+        let (assigned, ranges) = super::allocate_nonroot_bars(
+            &bars,
+            audit_address(1, 0),
+            true,
+            None,
+            &mut audit_resources(),
+        )
+        .unwrap();
+        assert!(ranges.is_empty());
+        assert!(assigned.iter().all(|bar| bar.address() == 0));
+    }
+
+    #[test]
+    fn bar_audit_protected_hotplug_p40_and_mixed_widths() {
+        let windows = [
+            AddressRange::from_start_and_size(0xd000_0000, 32 << 20).unwrap(),
+            AddressRange::from_start_and_size(128 << 30, 64 << 30).unwrap(),
+        ];
+        for bars in [
+            vec![
+                audit_bar(0, 16 << 20, false, false),
+                audit_bar(2, 32 << 30, true, true),
+                audit_bar(4, 32 << 20, true, true),
+            ],
+            vec![
+                audit_bar(0, 16 << 20, false, true),
+                audit_bar(2, 32 << 20, true, true),
+                audit_bar(4, 4096, true, false),
+            ],
+        ] {
+            let (assigned, ranges) = super::allocate_nonroot_bars(
+                &bars,
+                audit_address(1, 0),
+                true,
+                Some(windows),
+                &mut audit_resources(),
+            )
+            .unwrap();
+            for bar in assigned {
+                assert_eq!(bar.address() % bar.size(), 0);
+            }
+            for range in ranges {
+                assert!(windows[usize::from(range.prefetchable)].contains_range(
+                    AddressRange::from_start_and_size(range.addr, range.size).unwrap()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn bar_audit_protected_hotplug_rejects_capacity_and_alignment_failures() {
+        let bars = [
+            audit_bar(0, 16 << 20, false, false),
+            audit_bar(2, 32 << 30, true, true),
+        ];
+        for windows in [
+            [
+                AddressRange::from_start_and_size(0xd000_0000, 8 << 20).unwrap(),
+                AddressRange::from_start_and_size(128 << 30, 64 << 30).unwrap(),
+            ],
+            [
+                AddressRange::from_start_and_size(0xd000_0000, 32 << 20).unwrap(),
+                AddressRange::from_start_and_size((128 << 30) + 4096, 32 << 30).unwrap(),
+            ],
+            [
+                AddressRange::from_start_and_size(1 << 32, 32 << 20).unwrap(),
+                AddressRange::from_start_and_size(128 << 30, 64 << 30).unwrap(),
+            ],
+        ] {
+            assert!(super::allocate_nonroot_bars(
+                &bars,
+                audit_address(1, 0),
+                true,
+                Some(windows),
+                &mut audit_resources()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn bar_audit_nonroot_allocation_failure_rolls_back() {
+        let mut resources = audit_resources();
+        let bars = [
+            audit_bar(0, 16384, true, false),
+            audit_bar(2, 1 << 50, true, true),
+        ];
+        assert!(super::allocate_nonroot_bars(
+            &bars,
+            audit_address(1, 0),
+            false,
+            None,
+            &mut resources
+        )
+        .is_err());
+        assert!(resources
+            .mmio_allocator_any()
+            .get(&resources::Alloc::PciBridgeWindow {
+                bus: 1,
+                dev: 0,
+                func: 0
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn bar_audit_allocator_overflow_is_out_of_space() {
+        let mut allocator =
+            VfioResourceAllocator::new(AddressRange::from_start_and_end(1, u64::MAX)).unwrap();
+        assert!(allocator.allocate_with_align(u64::MAX, 4096).is_err());
+        let mut allocator =
+            VfioResourceAllocator::new(AddressRange::from_start_and_end(u64::MAX - 4094, u64::MAX))
+                .unwrap();
+        assert!(allocator.allocate_with_align(4096, 4096).is_err());
+        assert_eq!(
+            allocator.allocate_with_align(1, 1).unwrap(),
+            u64::MAX - 4094
+        );
+    }
+
+    #[test]
+    fn bar_audit_probe_io_rom_and_64bit_width() {
+        let io = super::bar_from_probe(0, 0xffff_fffd, u32::MAX).unwrap();
+        assert!(io.is_io());
+        assert_eq!(io.size(), 4);
+        let rom = super::bar_from_probe(6, 0xffff_0001, u32::MAX).unwrap();
+        assert!(rom.is_expansion_rom());
+        assert!(!rom.is_64bit_memory() && !rom.is_prefetchable());
+        assert_eq!(rom.size(), 65536);
+        let large = super::bar_from_probe(1, 0x0000_000c, 0xffff_fff8).unwrap();
+        assert!(large.is_64bit_memory() && large.is_prefetchable());
+        assert_eq!(large.size(), 32 << 30);
+        assert!(super::bar_from_probe(0, 0, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn bar_audit_config_write_odd_64bit_bar_and_rom() {
+        let bar = audit_bar(1, 1 << 20, true, true).set_address(0x12_4000_0000);
+        assert_eq!(
+            super::bar_address_after_write(&bar, bar.reg_index() + 1, 0x34),
+            Some(0x34_4000_0000)
+        );
+        assert_eq!(
+            super::bar_address_after_write(&bar, bar.reg_index(), 0x8000_000c),
+            Some(0x12_8000_0000)
+        );
+        assert_eq!(
+            super::bar_address_after_write(&bar, bar.reg_index() + 2, 0),
+            None
+        );
+        let rom = audit_bar(6, 65536, false, false);
+        assert_eq!(
+            super::bar_address_after_write(&rom, 12, 0xd000_0001),
+            Some(0xd000_0000)
+        );
+    }
+    // Exercise endpoint allocation and bridge configuration in the same scope
+    // used by generate_pci_topology(), rather than testing synthetic BARs only.
+    fn cold_scoped_bridge(
+        resources: &mut resources::SystemAllocator,
+        bus: u8,
+        sizes: &[u64],
+    ) -> Vec<super::BarRange> {
+        use super::super::PciDevice;
+        resources
+            .with_pci_mmio_scope(|resources| {
+                let mut ranges = Vec::new();
+                for (func, &size) in sizes.iter().enumerate() {
+                    let (_, bars) = super::allocate_nonroot_bars(
+                        &[audit_bar(0, size, true, false)],
+                        audit_address(bus, func as u8),
+                        false,
+                        None,
+                        resources,
+                    )?;
+                    ranges.extend(bars);
+                }
+                let windows = audit_bridge(bus).configure_bridge_window(resources, &ranges)?;
+                for bar in ranges {
+                    assert!(windows.iter().any(|w| !w.prefetchable
+                        && w.addr <= bar.addr
+                        && bar.addr + bar.size <= w.addr + w.size));
+                }
+                Ok::<_, super::PciDeviceError>(windows)
+            })
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn bar_audit_cold_siblings_do_not_straddle_prior_bridge() {
+        // A leaves a 15 MiB alignment hole before B. C must not put its small
+        // BAR in that hole and its large BAR beyond B.
+        for sizes in [[1 << 20, 32 << 20], [32 << 20, 1 << 20]] {
+            let mut resources = audit_resources();
+            let a = cold_scoped_bridge(&mut resources, 1, &[1 << 20]);
+            let b = cold_scoped_bridge(&mut resources, 2, &[16 << 20]);
+            let c = cold_scoped_bridge(&mut resources, 3, &sizes);
+            assert_eq!(a[0].addr, 0xd000_0000);
+            assert_eq!(b[0].addr, 0xd100_0000);
+            assert!(c[0].addr >= b[0].addr + b[0].size);
+            for (i, left) in [&a, &b, &c].iter().enumerate() {
+                for right in [&a, &b, &c].iter().skip(i + 1) {
+                    for l in left.iter() {
+                        for r in right.iter() {
+                            assert!(l.addr + l.size <= r.addr || r.addr + r.size <= l.addr);
+                        }
+                    }
+                }
+            }
+            // The gap before B was not consumed by the scoped allocator.
+            let id = resources.get_anon_alloc();
+            assert_eq!(
+                resources
+                    .mmio_allocator(resources::MmioType::Low)
+                    .allocate_with_align(1 << 20, id, "reuse gap".into(), 1 << 20)
+                    .unwrap(),
+                0xd010_0000
+            );
+        }
+    }
+
+    #[test]
+    fn bar_audit_cold_empty_prefetch_does_not_capture_memory_hole() {
+        let mut resources = resources::SystemAllocator::new(
+            resources::SystemAllocatorConfig {
+                io: None,
+                low_mmio: AddressRange::from_start_and_end(0xd000_0000, 0xdfff_ffff),
+                high_mmio: AddressRange::empty(),
+                platform_mmio: None,
+                first_irq: 5,
+            },
+            None,
+            &[],
+        )
+        .unwrap();
+        let windows = cold_scoped_bridge(&mut resources, 1, &[1 << 20, 16 << 20]);
+        assert_eq!(windows.len(), 1);
+        assert!(!windows[0].prefetchable);
+        assert_eq!((windows[0].addr, windows[0].size), (0xd000_0000, 32 << 20));
+    }
+
+    #[test]
+    fn bar_audit_cold_nested_scopes_cover_descendants() {
+        use super::super::PciDevice;
+        let mut resources = audit_resources();
+        let parent = resources
+            .with_pci_mmio_scope(|resources| {
+                let mut children = cold_scoped_bridge(resources, 2, &[1 << 20]);
+                children.extend(cold_scoped_bridge(resources, 3, &[16 << 20]));
+                children.extend(cold_scoped_bridge(resources, 4, &[1 << 20, 32 << 20]));
+                let windows = audit_bridge(1).configure_bridge_window(resources, &children)?;
+                for child in children {
+                    assert!(windows.iter().any(
+                        |w| w.addr <= child.addr && child.addr + child.size <= w.addr + w.size
+                    ));
+                }
+                Ok::<_, super::PciDeviceError>(windows)
+            })
+            .unwrap()
+            .unwrap();
+        let sibling = cold_scoped_bridge(&mut resources, 5, &[16 << 20]);
+        assert!(sibling[0].addr >= parent[0].addr + parent[0].size);
+    }
+    #[test]
+    fn bar_audit_cold_four_devices_topology_and_order() {
+        use super::super::PciDevice;
+        // Four NVMe controllers, or two P40s plus two NVMe controllers.
+        // Each profile covers all 24 argument orders and three guest topologies.
+        for gpu_count in [0, 2] {
+            for buses in [[1u8, 1, 1, 1], [1, 1, 2, 2], [1, 2, 3, 4]] {
+                for a in 0..4 {
+                    for b in 0..4 {
+                        for c in 0..4 {
+                            for d in 0..4 {
+                                let order = [a, b, c, d];
+                                if (0..4).any(|i| (0..i).any(|j| order[i] == order[j])) {
+                                    continue;
+                                }
+                                let mut resources = audit_resources();
+                                let mut all_windows: Vec<super::BarRange> = Vec::new();
+                                for bus in 1..=4 {
+                                    if !buses.contains(&bus) {
+                                        continue;
+                                    }
+                                    let windows = resources
+                                        .with_pci_mmio_scope(|resources| {
+                                            let mut ranges = Vec::new();
+                                            for index in order {
+                                                if buses[index] != bus {
+                                                    continue;
+                                                }
+                                                let bars = if index < gpu_count {
+                                                    vec![
+                                                        audit_bar(0, 16 << 20, false, false),
+                                                        audit_bar(2, 32 << 30, true, true),
+                                                        audit_bar(4, 32 << 20, true, true),
+                                                        audit_bar(6, 64 << 10, false, false),
+                                                    ]
+                                                } else {
+                                                    vec![audit_bar(0, 16384, true, false)]
+                                                };
+                                                let (assigned, r) = super::allocate_nonroot_bars(
+                                                    &bars,
+                                                    audit_address(bus, index as u8),
+                                                    false,
+                                                    None,
+                                                    resources,
+                                                )?;
+                                                for bar in assigned {
+                                                    assert_eq!(bar.address() % bar.size(), 0);
+                                                }
+                                                ranges.extend(r);
+                                            }
+                                            let windows = audit_bridge(bus)
+                                                .configure_bridge_window(resources, &ranges)?;
+                                            for bar in ranges {
+                                                assert!(windows
+                                                    .iter()
+                                                    .any(|w| w.prefetchable == bar.prefetchable
+                                                        && w.addr <= bar.addr
+                                                        && bar.addr + bar.size <= w.addr + w.size));
+                                            }
+                                            Ok::<_, super::PciDeviceError>(windows)
+                                        })
+                                        .unwrap()
+                                        .unwrap();
+                                    for window in windows {
+                                        assert_eq!(window.addr % (1 << 20), 0);
+                                        assert_eq!(window.size % (1 << 20), 0);
+                                        for prior in &all_windows {
+                                            assert!(
+                                                window.addr + window.size <= prior.addr
+                                                    || prior.addr + prior.size <= window.addr
+                                            );
+                                        }
+                                        let id = resources.get_anon_alloc();
+                                        assert!(resources
+                                            .mmio_allocator_any()
+                                            .allocate_at(
+                                                AddressRange::from_start_and_size(
+                                                    window.addr,
+                                                    window.size
+                                                )
+                                                .unwrap(),
+                                                id,
+                                                "must overlap".into(),
+                                            )
+                                            .is_err());
+                                        all_windows.push(window);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1009,22 +1009,28 @@ fn generate_pci_topology(
             // If this device is a pci bridge (a.k.a., it has a pci bus structure),
             // create its topology recursively
             if let Some(child_bus) = devices[dev_idx].0.get_new_pci_bus() {
-                let (child_bar_ranges, child_sub_bus) = generate_pci_topology(
-                    child_bus.clone(),
-                    resources,
-                    io_ranges,
-                    device_ranges,
-                    device_addrs,
-                    devices,
-                )?;
+                let (bridge_window, child_sub_bus) = resources
+                    .with_pci_mmio_scope(|resources| {
+                        let (child_bar_ranges, child_sub_bus) = generate_pci_topology(
+                            child_bus.clone(),
+                            resources,
+                            io_ranges,
+                            device_ranges,
+                            device_addrs,
+                            devices,
+                        )?;
+                        let windows = devices[dev_idx]
+                            .0
+                            .configure_bridge_window(resources, &child_bar_ranges)
+                            .map_err(DeviceRegistrationError::ConfigureWindowSize)?;
+                        Ok::<_, DeviceRegistrationError>((windows, child_sub_bus))
+                    })
+                    .map_err(DeviceRegistrationError::AllocateIoResource)??;
                 let device = &mut devices[dev_idx].0;
                 parent_bus
                     .lock()
                     .add_child_bus(child_bus.clone())
                     .map_err(|_| DeviceRegistrationError::BrokenPciTopology)?;
-                let bridge_window = device
-                    .configure_bridge_window(resources, &child_bar_ranges)
-                    .map_err(DeviceRegistrationError::ConfigureWindowSize)?;
                 bar_ranges.extend(bridge_window);
 
                 let ranges = device

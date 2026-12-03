@@ -16,7 +16,7 @@ use crate::Result;
 /// Use `AddressAllocator` whenever an address range needs to be allocated to different users.
 /// Allocations must be uniquely tagged with an Alloc enum, which can be used for lookup.
 /// An human-readable tag String must also be provided for debugging / reference.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddressAllocator {
     /// The list of pools from which address are allocated. The union
     /// of all regions from |allocs| and |regions| equals the pools.
@@ -96,6 +96,41 @@ impl AddressAllocator {
         &self.pools
     }
 
+    pub(crate) fn allocated_ranges(&self) -> impl Iterator<Item = AddressRange> + '_ {
+        self.allocs.values().map(|(range, _)| *range)
+    }
+
+    pub(crate) fn free_ranges(&self) -> impl Iterator<Item = AddressRange> + '_ {
+        self.regions.iter().copied()
+    }
+
+    // A bridge aperture cannot span an allocation owned by another subtree.
+    // Use a single free extent, trimmed to the bridge's decode granularity.
+    pub(crate) fn bridge_scope(&self, alignment: u64) -> Result<Self> {
+        let pool = self
+            .regions
+            .iter()
+            .filter_map(|r| {
+                let start = r.start.checked_add(alignment - 1)? & !(alignment - 1);
+                let end = if r.end & (alignment - 1) == alignment - 1 {
+                    r.end
+                } else {
+                    (r.end & !(alignment - 1)).checked_sub(1)?
+                };
+                (start <= end).then_some(AddressRange { start, end })
+            })
+            .max_by_key(|r| u128::from(r.end) - u128::from(r.start) + 1)
+            .unwrap_or_else(AddressRange::empty);
+        Self::new(pool, Some(self.min_align), Some(self.preferred_align))
+    }
+
+    pub(crate) fn import_allocations(&mut self, other: Self) -> Result<()> {
+        for (id, (range, tag)) in other.allocs {
+            self.allocate_at(range, id, tag)?;
+        }
+        Ok(())
+    }
+
     fn internal_allocate_from_slot(
         &mut self,
         slot: AddressRange,
@@ -144,11 +179,12 @@ impl AddressAllocator {
             self.regions
                 .iter()
                 .find(|range| {
-                    match range.start % alignment {
-                        0 => range.start.checked_add(size - 1),
-                        r => range.start.checked_add(size - 1 + alignment - r),
-                    }
-                    .map_or(false, |end| end <= range.end)
+                    let padding = range.start.wrapping_neg() & (alignment - 1);
+                    range
+                        .start
+                        .checked_add(padding)
+                        .and_then(|start| start.checked_add(size - 1))
+                        .map_or(false, |end| end <= range.end)
                 })
                 .cloned()
         } else {
@@ -170,12 +206,12 @@ impl AddressAllocator {
                 let start = if !reverse {
                     match slot.start % alignment {
                         0 => slot.start,
-                        r => slot.start + alignment - r,
+                        r => slot.start + (alignment - r),
                     }
                 } else {
                     (slot.end - (size - 1)) & !(alignment - 1)
                 };
-                let end = start + size - 1;
+                let end = start + (size - 1);
                 let range = AddressRange { start, end };
 
                 self.internal_allocate_from_slot(slot, range, alloc, tag)
@@ -1102,5 +1138,58 @@ mod tests {
         let pool = AddressAllocator::new_from_list(ranges, None, None).unwrap();
 
         assert_eq!(pool.get_max_addr(), 0xFFFFF);
+    }
+
+    #[test]
+    fn bar_audit_alignment_overflow_is_error() {
+        let mut allocator =
+            AddressAllocator::new(AddressRange::from_start_and_end(1, u64::MAX), Some(1), None)
+                .unwrap();
+        assert_eq!(
+            allocator.allocate_with_align(u64::MAX, Alloc::Anon(1), "overflow".to_string(), 4096),
+            Err(Error::OutOfSpace)
+        );
+        let mut allocator = AddressAllocator::new(
+            AddressRange::from_start_and_end(u64::MAX - 4095, u64::MAX),
+            Some(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            allocator
+                .allocate_with_align(4096, Alloc::Anon(1), "last page".to_string(), 4096)
+                .unwrap(),
+            u64::MAX - 4095
+        );
+    }
+    #[test]
+    fn bar_audit_scope_trims_pool_edges_and_selects_largest_gap() {
+        let mut parent = AddressAllocator::new(
+            AddressRange::from_start_and_end(0xd000_1000, 0xd7ff_efff),
+            Some(4096),
+            None,
+        )
+        .unwrap();
+        parent
+            .allocate_at(
+                AddressRange::from_start_and_end(0xd100_0000, 0xd1ff_ffff),
+                Alloc::Anon(1),
+                "foreign bridge".into(),
+            )
+            .unwrap();
+        let scope = parent.bridge_scope(1 << 20).unwrap();
+        assert_eq!(
+            scope.pools(),
+            &[AddressRange::from_start_and_end(0xd200_0000, 0xd7ef_ffff)]
+        );
+        let last = AddressAllocator::new(
+            AddressRange::from_start_and_end(u64::MAX - (1 << 20) + 1, u64::MAX),
+            Some(4096),
+            None,
+        )
+        .unwrap()
+        .bridge_scope(1 << 20)
+        .unwrap();
+        assert_eq!(last.pools()[0].end, u64::MAX);
     }
 }
